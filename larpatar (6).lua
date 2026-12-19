@@ -271,6 +271,7 @@ function Types.kind(typeName)
 	if Types.SlotLabel[typeName] then return "Body", typeName end
 	if Types.AnimByType[typeName] then return "Anim", Types.AnimByType[typeName].Key end
 	if typeName == "Hat" or typeName:find("Accessory$") then return "Item" end
+	if typeName == "EmoteAnimation" then return "Emote" end -- lives on the emote wheel, not on the body
 	return nil
 end
 
@@ -281,6 +282,7 @@ local Avatar = {
 	OnChanged = {}, -- listeners, called whenever the look changes
 	OnBusy = {},
 	Notify = function() end, -- replaced by the UI
+	OnSession = function() end, -- called for every new character
 }
 local Look -- what the player is wearing right now
 local Session -- per-character data: snapshot of the original avatar etc.
@@ -1078,7 +1080,7 @@ end
 function Avatar.canWear(item)
 	if not Session then return false, "Your character is still loading." end
 	local kind = Types.kind(Types.name(item.Type))
-	if not kind then return false, "This item type cannot be worn here." end
+	if not kind or kind == "Emote" then return false, "This item type cannot be worn here." end
 	local r15 = Avatar.isR15(Session.Character)
 	if kind == "Anim" and not r15 then return false, "Animations need an R15 avatar." end
 	if item.Local and r15 then return false, "The local pack only works on R6 avatars." end
@@ -1375,6 +1377,7 @@ local function setupCharacter(character)
 	if not restore then Look = Avatar.emptyLook() end
 	Session = session
 	sharedEnv.__LarpatarSession = session
+	task.spawn(Avatar.OnSession, session)
 	for _, child in ipairs(character:GetChildren()) do registerOriginal(session, child) end
 	-- Nothing to restore: start with the chosen outfit. Read after the session is set up,
 	-- because old outfit files are compared with the real avatar.
@@ -1396,6 +1399,7 @@ function Avatar.start()
 		-- Script was run again on the same character: keep the real "original" snapshot.
 		Session, Look = old, old.Look
 		watchCharacter(Session)
+		task.spawn(Avatar.OnSession, Session)
 		Avatar.sync()
 	else
 		task.spawn(setupCharacter, player.Character)
@@ -1403,6 +1407,232 @@ function Avatar.start()
 	globalMaid.add(player.CharacterAdded:Connect(function(character)
 		if alive() then setupCharacter(character) end
 	end))
+end
+
+---------------------------------------------------------------------------
+-- Emote wheel
+---------------------------------------------------------------------------
+-- Roblox reads its emote wheel from the HumanoidDescription inside the character, so filling
+-- that in on this client is enough. Settings.Wheel = {{Slot, Id, Name}, ...}; nil means the
+-- player never changed anything and keeps the emotes of their real avatar.
+local Emotes = {Slots = 8, OnChanged = {}}
+
+local function emoteHumanoid()
+	local character = Session and Session.Character
+	return character and character.Parent and character:FindFirstChildOfClass("Humanoid") or nil
+end
+
+-- {[slot] = {Id, Name}} out of a list of {Slot, Id, Name}; skips anything odd in the file.
+local function readWheel(list)
+	local slots = {}
+	for _, entry in ipairs(type(list) == "table" and list or {}) do
+		local slot = type(entry) == "table" and tonumber(entry.Slot)
+		local id = slot and tonumber(entry.Id)
+		if id and id > 0 and slot >= 1 and slot <= Emotes.Slots and slot == math.floor(slot) then
+			slots[slot] = {Id = id, Name = tostring(entry.Name or id)}
+		end
+	end
+	return slots
+end
+
+-- What the wheel looks like now.
+function Emotes.wheel()
+	if Settings.Wheel ~= nil then return readWheel(Settings.Wheel) end
+	local real = Session and Session.RealEmotes
+	return readWheel(real and real.List)
+end
+
+function Emotes.slotOf(id)
+	for slot, emote in pairs(Emotes.wheel()) do
+		if emote.Id == tonumber(id) then return slot end
+	end
+	return nil
+end
+
+function Emotes.freeSlot()
+	local wheel = Emotes.wheel()
+	for slot = 1, Emotes.Slots do
+		if not wheel[slot] then return slot end
+	end
+	return nil
+end
+
+-- Writes the wheel into the character. Roblox finds emotes by name, so names must differ.
+function Emotes.apply()
+	local humanoid = emoteHumanoid()
+	local description = humanoid and Session.EmoteSource
+	if not description or description.Parent ~= humanoid then return end
+	local real = Session.RealEmotes
+	if Settings.Wheel == nil then
+		if Session.EmotesChanged then
+			description:SetEmotes(real.Emotes)
+			description:SetEquippedEmotes(real.Equipped)
+			Session.EmotesChanged = false
+		end
+		Session.EmoteNames = {}
+		for slot, emote in pairs(readWheel(real.List)) do Session.EmoteNames[slot] = emote.Name end
+		return
+	end
+	local emotes, equipped, names = Util.copy(real.Emotes), {}, {}
+	local wheel = Emotes.wheel()
+	for slot = 1, Emotes.Slots do
+		local emote = wheel[slot]
+		if emote then
+			local name, number = emote.Name, 1
+			while emotes[name] and tonumber(emotes[name][1]) ~= emote.Id do
+				number += 1
+				name = emote.Name .. " " .. number
+			end
+			emotes[name] = {emote.Id}
+			names[slot] = name
+			table.insert(equipped, {Slot = slot, Name = name})
+		end
+	end
+	description:SetEmotes(emotes)
+	description:SetEquippedEmotes(equipped)
+	Session.EmoteNames, Session.EmotesChanged = names, true
+end
+
+-- Puts the emotes of the real avatar back (used when unloading).
+function Emotes.restore(session)
+	local description, real = session.EmoteSource, session.RealEmotes
+	if session.EmotesChanged and description and description.Parent and real then
+		pcall(function()
+			description:SetEmotes(real.Emotes)
+			description:SetEquippedEmotes(real.Equipped)
+		end)
+	end
+	session.EmoteSource, session.RealEmotes, session.EmotesChanged = nil, nil, nil
+end
+
+local function emotesChanged()
+	local ok, problem = pcall(Emotes.apply)
+	if not ok then
+		warn("[Larpatar] emotes: " .. tostring(problem))
+		Avatar.Notify("The emote wheel could not be changed.", "bad")
+	end
+	for _, listener in ipairs(Emotes.OnChanged) do task.spawn(listener) end
+	return ok
+end
+
+local function saveWheel(slots)
+	local list = {}
+	for slot = 1, Emotes.Slots do
+		if slots[slot] then table.insert(list, {Slot = slot, Id = slots[slot].Id, Name = slots[slot].Name}) end
+	end
+	Settings.Wheel = list
+	Store.saveSettings()
+	return emotesChanged()
+end
+
+-- Puts an emote in a slot, replacing what was there. Returns false when it cannot.
+function Emotes.equip(item, slot)
+	if not Session then
+		Avatar.Notify("Your character is still loading.", "bad")
+		return false
+	elseif not Avatar.isR15(Session.Character) then
+		Avatar.Notify("Emotes need an R15 avatar.", "bad")
+		return false
+	end
+	local slots = Emotes.wheel()
+	local before = Emotes.slotOf(item.Id)
+	if before then slots[before] = nil end -- moving, not doubling
+	slots[slot] = {Id = tonumber(item.Id), Name = tostring(item.Name)}
+	return saveWheel(slots)
+end
+
+function Emotes.remove(slot)
+	local slots = Emotes.wheel()
+	slots[slot] = nil
+	saveWheel(slots)
+end
+
+function Emotes.reset()
+	Settings.Wheel = nil
+	Store.saveSettings()
+	emotesChanged()
+end
+
+-- Called for every new character. Yields until Roblox has added the description.
+function Emotes.attach(session)
+	local humanoid = session.Character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return end
+	local function use(description)
+		if not alive() or Session ~= session or description.Parent ~= humanoid then return end
+		if session.EmoteSource ~= description then
+			local emotes, equipped, list = description:GetEmotes(), description:GetEquippedEmotes(), {}
+			for index, entry in ipairs(equipped) do
+				local name = type(entry) == "table" and entry.Name or entry
+				local ids = emotes[name]
+				if ids and ids[1] then
+					table.insert(list, {Slot = type(entry) == "table" and entry.Slot or index, Id = ids[1], Name = name})
+				end
+			end
+			session.EmoteSource = description
+			session.RealEmotes = {Emotes = emotes, Equipped = equipped, List = list}
+			session.EmotesChanged = false
+		end
+		emotesChanged()
+	end
+	-- The game can dress the character again, which brings a new description.
+	globalMaid.add(humanoid.ChildAdded:Connect(function(child)
+		if child:IsA("HumanoidDescription") then
+			task.wait()
+			use(child)
+		end
+	end))
+	local description = humanoid:FindFirstChildOfClass("HumanoidDescription")
+	if description then use(description) end
+end
+
+Avatar.OnSession = Emotes.attach
+
+-- Yields. Returns the Animation of an emote, or nil.
+function Emotes.clip(id)
+	local folder = Avatar.loadAsset(id)
+	return folder and folder:FindFirstChildWhichIsA("Animation", true) or nil
+end
+
+-- Plays an emote on the real character; everyone sees it, like a normal emote.
+function Emotes.play(slot)
+	local emote, humanoid = Emotes.wheel()[slot], emoteHumanoid()
+	if not emote or not humanoid then return end
+	task.spawn(function()
+		local name = Session.EmoteNames and Session.EmoteNames[slot]
+		local ok, played = false, false
+		if name then ok, played = Util.call(humanoid, {"PlayEmoteAsync", "PlayEmote"}, name) end
+		if ok and played then return end
+		-- Some games replace the script that plays emotes: play the animation directly.
+		local clip = Emotes.clip(emote.Id)
+		local animator = humanoid:FindFirstChildOfClass("Animator")
+		if not clip or not animator or not alive() then
+			Avatar.Notify("Could not play " .. emote.Name, "bad")
+			return
+		end
+		if Emotes.Track then Emotes.Track:Stop(0.2) end
+		local started, track = pcall(function() return animator:LoadAnimation(clip) end)
+		if not started then
+			Avatar.Notify("Could not play " .. emote.Name, "bad")
+			return
+		end
+		Emotes.Track = track
+		track:Play(0.2)
+		while alive() and Emotes.Track == track and track.IsPlaying and humanoid.Parent do
+			if humanoid.MoveDirection.Magnitude > 0 then break end -- walking ends an emote
+			task.wait(0.1)
+		end
+		track:Stop(0.2)
+	end)
+end
+
+-- Opens Roblox's own wheel. Returns false when the game switched it off.
+function Emotes.open()
+	local ok, opened = pcall(function()
+		if not game:GetService("StarterGui"):GetCoreGuiEnabled(Enum.CoreGuiType.EmotesMenu) then return false end
+		game:GetService("GuiService"):SetEmotesMenuOpen(true)
+		return true
+	end)
+	return ok and opened
 end
 
 ---------------------------------------------------------------------------
@@ -1843,6 +2073,7 @@ function Net.unload()
 				end
 			end)
 		end
+		if session then Emotes.restore(session) end
 		local sessions, ready = {}, {}
 		if session then table.insert(sessions, session) end
 		for _, peer in pairs(peers) do
@@ -3094,6 +3325,10 @@ function Pages.open(name)
 	searchBox.Text = ""
 	searchBox.Visible, filterButton.Visible = false, false
 	Preview.Still = name == "Studio"
+	if Preview.Clip then -- an animation must not keep playing on other pages
+		Preview.Clip = nil
+		task.spawn(Preview.refresh)
+	end
 	for key, button in pairs(navButtons) do
 		Theme.paint(button, "TextColor3", key == name and "OnAccent" or "Muted", true)
 	end
@@ -3173,6 +3408,7 @@ function Pages.typeLabel(item)
 	local kind, slot = Types.kind(name)
 	if kind == "Body" then return Types.SlotLabel[slot] end
 	if kind == "Anim" then return Types.AnimByKey[slot].Label .. " animation" end
+	if kind == "Emote" then return "Emote" end
 	local base = name and name:match("^(%a+)Accessory$")
 	return base and base .. " accessory" or tostring(name or "Item")
 end
@@ -3216,8 +3452,24 @@ local function wearBundle(item)
 	end)
 end
 
+function Pages.isEmote(item)
+	return item.Kind ~= "Bundle" and Types.kind(Types.name(item.Type)) == "Emote"
+end
+
+-- Whether it is in use, and the words for the button that changes that.
+function Pages.wearState(item)
+	if Pages.isEmote(item) then
+		local slot = Emotes.slotOf(item.Id)
+		return slot ~= nil, slot and "Remove" or "Equip"
+	end
+	local worn = Avatar.isWorn(item)
+	return worn, worn and "Take off" or "Wear"
+end
+
 local function toggleWear(item)
-	if Avatar.isWorn(item) then
+	if Pages.isEmote(item) then
+		Pages.toggleEmote(item)
+	elseif Avatar.isWorn(item) then
 		Avatar.takeOff(item)
 	elseif item.Kind == "Bundle" then
 		wearBundle(item)
@@ -3306,8 +3558,9 @@ function Pages.card(parent, item, order)
 
 	local isWorn = false
 	local function refresh()
-		local worn = item.Id ~= nil and Avatar.isWorn(item)
-		wear.Text = worn and "Take off" or "Wear"
+		local worn, text = false, "Wear"
+		if item.Id then worn, text = Pages.wearState(item) end
+		wear.Text = text
 		UI.setKind(wear, worn and "primary" or "ghost")
 		isWorn = worn
 		Theme.paint(stroke, "Color", worn and "Accent" or "Stroke")
@@ -3333,7 +3586,7 @@ function Pages.card(parent, item, order)
 		if item.Kind == "Bundle" then
 			Pages.bundle(item)
 		else
-			Preview.try({item}, item.Name)
+			Pages.preview(item, function() return card.Parent ~= nil and page == owner end)
 		end
 	end)
 	card.Parent = cell
@@ -3364,14 +3617,23 @@ end
 
 -- Plays one animation piece on the preview.
 function Pages.previewClip(piece, stillWanted)
-	local _, slot = Types.kind(Types.name(piece.Type))
+	local kind, slot = Types.kind(Types.name(piece.Type))
+	Preview.ClipToken = (Preview.ClipToken or 0) + 1
+	local token = Preview.ClipToken
 	task.spawn(function()
-		local clips = Avatar.loadClips(piece.Id, slot)
-		local folder = clips and (clips[Types.AnimByKey[slot].Folders[1]] or select(2, next(clips)))
-		if not stillWanted() then return end
-		if folder then
-			Preview.Clip = folder[1]
-			Preview.play(folder[1])
+		local clip
+		if kind == "Emote" then
+			clip = Emotes.clip(piece.Id)
+		else
+			local clips = Avatar.loadClips(piece.Id, slot)
+			local folder = clips and (clips[Types.AnimByKey[slot].Folders[1]] or select(2, next(clips)))
+			clip = folder and folder[1]
+		end
+		if not stillWanted() or token ~= Preview.ClipToken then return end
+		if clip then
+			Preview.Clip = clip
+			Preview.play(clip)
+			previewHint.Text = piece.Name
 		else
 			UI.toast("Could not load " .. piece.Name, "bad")
 		end
@@ -3466,14 +3728,14 @@ function Pages.bundle(item)
 			UI.label(row, piece.Name, {Position = UDim2.fromOffset(50, 7), Size = UDim2.new(1, -220, 0, 16)})
 			local label = kind == "Body" and Types.SlotLabel[slot]
 				or kind == "Anim" and (Types.AnimByKey[slot].Label .. " animation")
-				or kind == "Item" and "Accessory" or tostring(piece.Type)
+				or kind == "Item" and "Accessory" or kind == "Emote" and "Emote" or tostring(piece.Type)
 			UI.label(row, label, {
 				Position = UDim2.fromOffset(50, 24), Size = UDim2.new(1, -220, 0, 14), TextSize = 11, Theme = {TextColor3 = "Muted"},
 			})
 			UI.button(row, "Preview", "ghost", {
 				Size = UDim2.fromOffset(72, 30), Position = UDim2.new(1, -156, 0.5, -15), TextSize = 12,
 			}, function()
-				if kind ~= "Anim" then
+				if kind ~= "Anim" and kind ~= "Emote" then
 					Preview.try({piece}, piece.Name)
 					return
 				end
@@ -3483,8 +3745,8 @@ function Pages.bundle(item)
 				Size = UDim2.fromOffset(72, 30), Position = UDim2.new(1, -78, 0.5, -15), TextSize = 12,
 			}, function() toggleWear(piece) end)
 			table.insert(rowRefreshers, function()
-				local worn = Avatar.isWorn(piece)
-				wear.Text = worn and "Take off" or "Wear"
+				local worn, text = Pages.wearState(piece)
+				wear.Text = text
 				UI.setKind(wear, worn and "ghost" or "primary")
 			end)
 		end
@@ -3496,6 +3758,120 @@ function Pages.bundle(item)
 		end
 	end)
 end
+
+---------------------------------------------------------------------------
+-- Top of the Emotes page: the eight slots of the wheel
+---------------------------------------------------------------------------
+local WHEEL_HEIGHT = 116
+
+-- Equips into the picked slot, else the first free one. With a full wheel a slot must be picked.
+function Pages.toggleEmote(item)
+	local slot = Emotes.slotOf(item.Id)
+	if slot then
+		Emotes.remove(slot)
+		return
+	end
+	slot = Emotes.Picked or Emotes.freeSlot()
+	if not slot then
+		UI.toast("Your wheel is full. Pick a slot on the Emotes page to replace it.", "bad")
+		return
+	end
+	local old = Emotes.wheel()[slot]
+	if Emotes.equip(item, slot) then
+		UI.toast(old and (item.Name .. " replaced " .. old.Name) or (item.Name .. " is in slot " .. slot))
+		Emotes.Picked = nil
+		for _, listener in ipairs(Emotes.OnChanged) do task.spawn(listener) end
+	end
+end
+
+local function wheelStrip(current)
+	local strip = UI.new("Frame", {
+		Name = "Wheel", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, WHEEL_HEIGHT),
+	}, current.Frame)
+	local width, gap = 58, 8
+	local boxes = {}
+	local label = UI.label(strip, "", {
+		Position = UDim2.fromOffset(4, 72), Size = UDim2.new(1, -330, 0, 30), TextSize = 12, TextWrapped = true,
+	})
+	local buttons = {}
+	local function show()
+		if not strip.Parent then return end
+		local wheel, picked = Emotes.wheel(), Emotes.Picked
+		for slot, box in ipairs(boxes) do
+			local emote = wheel[slot]
+			box.Image.Image = emote and Pages.thumbnail(emote) or ""
+			box.Number.Visible = emote == nil
+			Theme.paint(box.Stroke, "Color", slot == picked and "Accent" or "Stroke")
+			Theme.paint(box.Stroke, "Enabled", slot == picked and "Yes" or "Outlined")
+			Theme.paint(box.Button, "BackgroundColor3", slot == picked and "AccentSoft" or "Surface", true)
+		end
+		local emote = picked and wheel[picked]
+		if not picked then
+			label.Text = "Click a slot to replace it, or just press Equip below."
+		elseif emote then
+			label.Text = "Slot " .. picked .. ": " .. emote.Name .. ". Equip below to replace it."
+		else
+			label.Text = "Slot " .. picked .. " is empty. Press Equip on an emote below."
+		end
+		buttons.Play.Visible, buttons.Remove.Visible = emote ~= nil and emote ~= false, emote ~= nil and emote ~= false
+	end
+	for slot = 1, Emotes.Slots do
+		local button = UI.new("TextButton", {
+			Name = "Slot", Text = "", Position = UDim2.fromOffset(3 + (slot - 1) * (width + gap), 4),
+			Size = UDim2.fromOffset(width, width), Theme = {BackgroundColor3 = "Surface"},
+		}, strip)
+		UI.corner(button, "RadiusSmall")
+		local number = UI.label(button, tostring(slot), {
+			Size = UDim2.fromScale(1, 1), TextSize = 18, TextXAlignment = Enum.TextXAlignment.Center,
+			Theme = {Font = "Bold", TextColor3 = "Muted"},
+		})
+		boxes[slot] = {
+			Button = button, Number = number, Stroke = UI.stroke(button),
+			Image = UI.new("ImageLabel", {
+				BackgroundTransparency = 1, Position = UDim2.fromOffset(3, 3), Size = UDim2.new(1, -6, 1, -6),
+				ScaleType = Enum.ScaleType.Fit,
+			}, button),
+		}
+		button.MouseEnter:Connect(function() play(hoverSound) end)
+		button.Activated:Connect(function()
+			play(clickSound)
+			Emotes.Picked = Emotes.Picked ~= slot and slot or nil
+			show()
+		end)
+	end
+	local function action(text, x, size, press)
+		return UI.button(strip, text, "ghost", {
+			Position = UDim2.new(1, x, 0, 73), Size = UDim2.fromOffset(size, 28), TextSize = 11,
+		}, press)
+	end
+	buttons.Play = action("Play", -318, 52, function()
+		if Emotes.Picked then Emotes.play(Emotes.Picked) end
+	end)
+	buttons.Remove = action("Remove", -260, 64, function()
+		if Emotes.Picked then Emotes.remove(Emotes.Picked) end
+	end)
+	action("Open wheel", -190, 84, function()
+		if Emotes.open() then
+			UI.setVisible(false)
+		else
+			UI.toast("This game turned the emote wheel off. Pick a slot and press Play instead.", "bad")
+		end
+	end)
+	UI.confirmButton(strip, "Real emotes", {
+		Position = UDim2.new(1, -100, 0, 73), Size = UDim2.fromOffset(88, 28), TextSize = 11,
+	}, function()
+		Emotes.reset()
+		UI.toast("Your own emotes are back")
+	end)
+	show()
+	current.ShowWheel = show
+end
+
+table.insert(Emotes.OnChanged, function()
+	if not page then return end
+	if page.ShowWheel then page.ShowWheel() end
+	for _, refresh in pairs(page.OnLook) do refresh() end
+end)
 
 ---------------------------------------------------------------------------
 -- Catalog pages (accessories, clothing, bundles, animations)
@@ -3529,6 +3905,7 @@ local CATALOG = {
 		{"Shoes", Bundles = {"Shoes"}}, {"Faces", Assets = {"Face"}}, {"Local pack", LocalPack = true},
 	},
 	Animations = {{"Packs", Bundles = {"Animations"}}},
+	Emotes = {{"Emotes", Assets = {"EmoteAnimation"}}},
 }
 
 local function searchCatalog(tab, query)
@@ -3656,11 +4033,13 @@ local function buildFilters(current, reload)
 	end))
 end
 
-local function catalogPage(tabs)
+-- header = {Height, Build}: extra controls above the results.
+local function catalogPage(tabs, header)
 	return function(current)
 		local frame, query, tab = current.Frame, "", tabs[1]
 		local hasChips = #tabs > 1
-		local top = hasChips and 42 or 0
+		local top = (hasChips and 42 or 0) + (header and header.Height or 0)
+		if header then header.Build(current) end
 		local grid = Pages.grid(frame, {Position = UDim2.fromOffset(0, top), Size = UDim2.new(1, 0, 1, -top)})
 		local message = UI.label(frame, "", {
 			Position = UDim2.new(0, 40, 0.42, 0), Size = UDim2.new(1, -80, 0, 44), TextSize = 14, TextWrapped = true,
@@ -3833,7 +4212,7 @@ end
 local OTHER_TYPES = {
 	[1] = "an image", [3] = "a sound", [4] = "a mesh", [5] = "a script", [9] = "a game", [10] = "a model",
 	[13] = "a decal", [19] = "a gear", [21] = "a badge", [24] = "an animation", [34] = "a game pass", [38] = "a plugin",
-	[40] = "a mesh part", [61] = "an emote", [62] = "a video", [73] = "a font",
+	[40] = "a mesh part", [62] = "a video", [73] = "a font",
 }
 
 -- Yields. Assets and bundles are numbered separately, so one id can be both.
@@ -3909,7 +4288,7 @@ function Pages.preview(item, stillWanted)
 				end)
 			end
 		end)
-	elseif Types.kind(item.Type) == "Anim" then
+	elseif Types.kind(item.Type) == "Anim" or Types.kind(item.Type) == "Emote" then
 		Pages.previewClip(item, stillWanted)
 	else
 		Preview.try({item}, item.Name)
@@ -3931,13 +4310,6 @@ local function lookupPage(current)
 		Position = UDim2.new(0, 40, 0.34, 0), Size = UDim2.new(1, -80, 0, 64), TextSize = 14, TextWrapped = true,
 		TextXAlignment = Enum.TextXAlignment.Center, Theme = {TextColor3 = "Muted"},
 	})
-	current.Maid.add(function() -- an animation must not keep playing on other pages
-		if Preview.Clip then
-			Preview.Clip = nil
-			task.spawn(Preview.refresh)
-		end
-	end)
-
 	local function clear()
 		for _, child in ipairs(results:GetChildren()) do
 			if child:IsA("GuiObject") then child:Destroy() end
@@ -4004,8 +4376,8 @@ local function lookupPage(current)
 			}, function() Pages.bundle(item) end)
 		end
 		local function refresh()
-			local worn = Avatar.isWorn(item)
-			wear.Text = worn and "Take off" or "Wear"
+			local worn, text = Pages.wearState(item)
+			wear.Text = text
 			UI.setKind(wear, worn and "ghost" or "primary")
 		end
 		refresh()
@@ -4857,6 +5229,10 @@ Pages.Info = {
 	Bundles = {Note = "Click a bundle to see its pieces", Build = catalogPage(CATALOG.Bundles)},
 	Animations = {Note = "Needs an R15 avatar", Build = catalogPage(CATALOG.Animations)},
 	["Item ID"] = {Title = "Find by ID", Note = "Paste an ID to preview and wear it", Build = lookupPage},
+	Emotes = {
+		Title = "Emote wheel", Note = "Click an emote to see it move",
+		Build = catalogPage(CATALOG.Emotes, {Height = WHEEL_HEIGHT, Build = wheelStrip}),
+	},
 	Skin = {Title = "Skin color", Note = "Pick a body part, then a color", Build = skinPage},
 	Outfits = {Note = "Saves everything you wear, bundles too", Build = outfitsPage},
 	Favorites = {Note = "Items and bundles you starred", Build = favoritesPage},
@@ -4864,7 +5240,7 @@ Pages.Info = {
 	Settings = {Note = "Saved automatically", Build = settingsPage},
 }
 
-for index, name in ipairs({"Accessories", "Clothing", "Bundles", "Animations", "Item ID", "Skin", "Outfits", "Favorites", "Studio", "Settings"}) do
+for index, name in ipairs({"Accessories", "Clothing", "Bundles", "Animations", "Emotes", "Item ID", "Skin", "Outfits", "Favorites", "Studio", "Settings"}) do
 	local button = UI.button(navHolder, name, "ghost", {
 		Size = UDim2.new(1, 0, 0, 36), LayoutOrder = index, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
 	}, function() Pages.open(name) end)

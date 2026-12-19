@@ -1317,7 +1317,9 @@ local function registerOriginal(session, child)
 	child:SetAttribute("LarpKey", key)
 	if not session.Peer and not session.Known[key] then -- never seen before: wear it until the player removes it
 		session.Known[key] = true
-		Look.Kept[key] = {}
+		-- Right after an outfit was loaded by itself, late parts of the real avatar must not join it.
+		local dressing = session.AutoLoadedAt and os.clock() - session.AutoLoadedAt < 15
+		if not dressing then Look.Kept[key] = {} end
 	end
 end
 
@@ -1336,6 +1338,14 @@ local function watchCharacter(session)
 			Avatar.sync()
 		end
 	end))
+end
+
+-- The outfit marked to load by itself, or nil.
+function Avatar.autoOutfit()
+	for _, outfit in ipairs(SavedOutfits) do
+		if type(outfit) == "table" and outfit.AutoLoad == true then return outfit end
+	end
+	return nil
 end
 
 local function setupCharacter(character)
@@ -1366,6 +1376,15 @@ local function setupCharacter(character)
 	Session = session
 	sharedEnv.__LarpatarSession = session
 	for _, child in ipairs(character:GetChildren()) do registerOriginal(session, child) end
+	-- Nothing to restore: start with the chosen outfit. Read after the session is set up,
+	-- because old outfit files are compared with the real avatar.
+	local auto = not restore and Avatar.autoOutfit()
+	local look = auto and Avatar.readOutfit(auto.Data)
+	if look then
+		Look = look
+		session.AutoLoadedAt = os.clock()
+		Avatar.Notify("Loaded " .. tostring(auto.Name))
+	end
 	watchCharacter(session)
 	Avatar.sync()
 end
@@ -4148,7 +4167,7 @@ local function outfitsPage(current)
 	local nameBox = UI.input(frame, "Name this outfit", {Position = UDim2.fromOffset(2, 2), Size = UDim2.new(1, -174, 0, 34)})
 	local grid = UI.scroll(frame, {Position = UDim2.fromOffset(0, 48), Size = UDim2.new(1, 0, 1, -48)})
 	UI.new("UIGridLayout", {
-		CellSize = UDim2.fromOffset(166, 214), CellPadding = UDim2.fromOffset(10, 10), SortOrder = Enum.SortOrder.LayoutOrder,
+		CellSize = UDim2.fromOffset(166, 246), CellPadding = UDim2.fromOffset(10, 10), SortOrder = Enum.SortOrder.LayoutOrder,
 	}, grid)
 	UI.pad(grid, 2)
 	local empty = UI.label(frame, "No outfits yet.\nDress up, give it a name and press Save outfit.", {
@@ -4170,7 +4189,11 @@ local function outfitsPage(current)
 			LayoutOrder = -index, Theme = {BackgroundColor3 = "Surface", BackgroundTransparency = "Panel"},
 		}, grid)
 		UI.corner(box)
-		UI.stroke(box)
+		local stroke = UI.stroke(box)
+		if outfit.AutoLoad then
+			Theme.paint(stroke, "Color", "Accent")
+			Theme.paint(stroke, "Enabled", "Yes")
+		end
 		local collage = UI.new("Frame", {
 			Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -16, 0, 88), Theme = {BackgroundColor3 = "Raised"},
 		}, box)
@@ -4231,6 +4254,17 @@ local function outfitsPage(current)
 			local at = table.find(SavedOutfits, outfit)
 			if at then table.remove(SavedOutfits, at) end
 			persist("Deleted " .. tostring(outfit.Name))
+			build()
+		end)
+		UI.button(box, outfit.AutoLoad and "Autoload: on" or "Autoload: off", outfit.AutoLoad and "soft" or "ghost", {
+			Position = UDim2.fromOffset(8, 212), Size = UDim2.new(1, -16, 0, 26), TextSize = 11,
+		}, function()
+			local on = not outfit.AutoLoad
+			for _, other in ipairs(SavedOutfits) do -- only one outfit can be the one
+				if type(other) == "table" then other.AutoLoad = nil end
+			end
+			outfit.AutoLoad = on or nil
+			persist(on and (tostring(outfit.Name) .. " will load by itself") or "Autoload is off")
 			build()
 		end)
 	end
